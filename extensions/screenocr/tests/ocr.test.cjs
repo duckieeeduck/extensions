@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const test = require("node:test");
+const { describe, test } = require("node:test");
 const { createHost } = require("./helpers.cjs");
 
 const callbackOptions = {
@@ -758,4 +758,153 @@ test("Windows requests helper diagnostics only in development builds", async (t)
   await development.load("src/ocr/windows.ts").recognizeWindows("fullscreen");
   assert.equal(development.calls[0][3].env.SCREENOCR_DEBUG, "1");
   assert.deepEqual(logged, ["ScreenOCR helper: screenocr 10ms forms-ready"]);
+});
+
+describe("Windows helper protocol rejects malformed output", () => {
+  const errorOutcome = (message) => ({ status: "error", message });
+  const invalidResponse = errorOutcome(
+    "The Windows OCR helper returned an invalid response.",
+  );
+  const invalidResult = errorOutcome(
+    "The Windows OCR helper returned an invalid result.",
+  );
+  const genericClipboard = errorOutcome(
+    "The clipboard does not contain a supported image.",
+  );
+  const language = (overrides = {}) => ({
+    tag: "ja-JP",
+    displayName: "Japanese",
+    ...overrides,
+  });
+  const malformedRecognitions = [
+    [
+      "empty output",
+      "",
+      errorOutcome("The Windows OCR helper returned an empty response."),
+    ],
+    ["null", "null", invalidResponse],
+    ["an array", "[]", invalidResponse],
+    ["a bare string", '"text"', invalidResponse],
+    ["recognized without text", '{"status":"recognized"}', invalidResult],
+    [
+      "recognized with empty text",
+      '{"status":"recognized","text":""}',
+      invalidResult,
+    ],
+    [
+      "recognized with whitespace text",
+      '{"status":"recognized","text":"   "}',
+      invalidResult,
+    ],
+    [
+      "recognized with non-string text",
+      '{"status":"recognized","text":5}',
+      invalidResult,
+    ],
+    [
+      "recognized with an extra key",
+      '{"status":"recognized","text":"a","extra":1}',
+      invalidResult,
+    ],
+    ["no-text with an extra key", '{"status":"no-text","x":1}', invalidResult],
+    [
+      "a __proto__ key shadowing status",
+      '{"__proto__":{"status":"recognized"},"text":"a"}',
+      invalidResult,
+    ],
+    [
+      "two concatenated JSON objects",
+      '{"status":"recognized","text":"a"}{"status":"recognized","text":"b"}',
+      invalidResponse,
+    ],
+  ];
+  for (const [label, stdout, expected] of malformedRecognitions) {
+    test(`recognizeWindows rejects ${label}`, async () => {
+      const host = createHost({ stdout });
+      assert.deepEqual(
+        await host.load("src/ocr/windows.ts").recognizeWindows("clipboard"),
+        expected,
+      );
+    });
+  }
+
+  test("recognizeWindows accepts a 7 MB valid payload", async () => {
+    const text = "a".repeat(7 * 1024 * 1024);
+    const host = createHost({
+      stdout: JSON.stringify({ status: "recognized", text }),
+    });
+    const outcome = await host
+      .load("src/ocr/windows.ts")
+      .recognizeWindows("clipboard");
+    assert.equal(outcome.status, "recognized");
+    assert.ok(
+      outcome.text === text,
+      "recognized text differs from the payload",
+    );
+  });
+
+  const malformedLanguageLists = [
+    [
+      "duplicate tags differing only by case",
+      [language(), language({ tag: "JA-jp" })],
+    ],
+    ["the auto tag", [language({ tag: "auto" })]],
+    ["a tag with spaces", [language({ tag: "ja JP" })]],
+    ["an empty display name", [language({ displayName: "" })]],
+    ["a whitespace display name", [language({ displayName: "   " })]],
+    ["a non-string display name", [language({ displayName: 5 })]],
+    ["an extra key on a language", [{ ...language(), extra: 1 }]],
+  ];
+  for (const [label, languages] of malformedLanguageLists) {
+    test(`getAvailableWindowsLanguages rejects ${label}`, async () => {
+      const host = createHost({
+        stdout: JSON.stringify({ status: "languages", languages }),
+      });
+      await assert.rejects(
+        host.load("src/ocr/windows.ts").getAvailableWindowsLanguages(),
+        {
+          message: "The Windows OCR helper returned an invalid language list.",
+        },
+      );
+    });
+  }
+
+  test("getAvailableWindowsLanguages rejects an extra key on the payload", async () => {
+    const host = createHost({
+      stdout: JSON.stringify({
+        status: "languages",
+        languages: [language()],
+        extra: 1,
+      }),
+    });
+    await assert.rejects(
+      host.load("src/ocr/windows.ts").getAvailableWindowsLanguages(),
+      {
+        message: "The Windows OCR helper returned an invalid language list.",
+      },
+    );
+  });
+
+  for (const [label, stdout] of [
+    ["an unknown code string", { status: "error", code: "clipboard-unknown" }],
+    ["the __proto__ code", { status: "error", code: "__proto__" }],
+    ["the constructor code", { status: "error", code: "constructor" }],
+    ["the toString code", { status: "error", code: "toString" }],
+    [
+      "a known code with an extra key",
+      { status: "error", code: "clipboard-busy", extra: 1 },
+    ],
+    ["a non-error status", { status: "recognized", code: "clipboard-busy" }],
+  ]) {
+    test(`clipboard exit 4 with ${label} maps to the generic message`, async () => {
+      const host = createHost({
+        processError: { code: 4 },
+        stdout: JSON.stringify(stdout),
+      });
+      assert.deepEqual(
+        await host.load("src/ocr/windows.ts").recognizeWindows("clipboard"),
+        genericClipboard,
+      );
+    });
+  }
 });
