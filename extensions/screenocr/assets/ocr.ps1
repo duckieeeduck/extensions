@@ -1,5 +1,14 @@
 # ScreenOCR Windows helper. Runs on demand under Windows PowerShell 5.1.
 # Stdout is reserved for one JSON protocol message; diagnostics use stderr.
+#
+# Exit codes (mirrored by HELPER_EXIT in src/ocr/windows.ts):
+#   0  success: recognized, no-text or languages payload
+#   2  the user cancelled the screen selection
+#   3  the requested OCR language is not installed
+#   4  clipboard input error; the payload carries the specific code
+#   5  unexpected failure; details are written to stderr
+#   6  another ScreenOCR screen capture is already in progress
+#   7  PowerShell runs in Constrained Language mode (organization policy)
 param(
     [ValidateSet('area', 'fullscreen', 'clipboard')]
     [string]$Mode,
@@ -9,12 +18,30 @@ param(
     [switch]$ListLanguages
 )
 
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    # App Control or AppLocker policies run unapproved scripts in Constrained Language
+    # mode, which blocks the .NET and Win32 calls this helper needs. Report the policy
+    # instead of attempting to work around it.
+    Write-Output '{"status":"error","code":"restricted-language"}'
+    exit 7
+}
+
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
 
 $script:MaxClipboardFileBytes = 128MB
 $script:MaxSourceDimension = 32768
 $script:MaxSourcePixels = 100000000L
+$script:AsTaskGeneric = $null
+$script:DebugOutput = $env:SCREENOCR_DEBUG -eq '1'
+$script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
+
+function Write-DebugLine {
+    param([string]$Message)
+    if ($script:DebugOutput) {
+        [Console]::Error.WriteLine("screenocr $($script:Clock.ElapsedMilliseconds)ms $Message")
+    }
+}
 
 function Write-ProtocolJson {
     param([object]$Value)
@@ -25,6 +52,117 @@ function Write-ProtocolJson {
     $stdout.Flush()
 }
 
+function Initialize-WinRt {
+    # Loaded only when OCR or the language list needs it, so the selection overlay
+    # appears without waiting for the Windows Runtime projections.
+    if ($script:AsTaskGeneric) { return }
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
+    $null = [Windows.Globalization.Language,Windows.Foundation,ContentType=WindowsRuntime]
+    $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
+    $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    })[0]
+    if (-not $script:AsTaskGeneric) { throw 'Windows Runtime initialization failed.' }
+    Write-DebugLine 'winrt-ready'
+}
+
+function Initialize-NativeMethods {
+    # Compiled once per helper run, only for screen capture modes.
+    if ('ScreenOcrNative.EscapeHotKey' -as [type]) { return }
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace ScreenOcrNative
+{
+    public static class Dpi
+    {
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+    }
+
+    // Registers Escape as a hot key for the lifetime of this object and cancels the
+    // target form when it is pressed. Windows does not always give a newly shown
+    // overlay keyboard focus; the hot key works without focus and keeps Escape from
+    // reaching the application underneath while the overlay is open.
+    public sealed class EscapeHotKey : NativeWindow, IDisposable
+    {
+        private const int WmHotKey = 0x0312;
+        private const int HotKeyId = 0x534F;
+        private const uint ModNoRepeat = 0x4000;
+        private const uint VkEscape = 0x1B;
+        private static readonly IntPtr MessageOnlyParent = new IntPtr(-3);
+        private readonly Form target;
+        private bool registered;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        public EscapeHotKey(Form target)
+        {
+            if (target == null) throw new ArgumentNullException("target");
+            this.target = target;
+            CreateParams parameters = new CreateParams();
+            parameters.Parent = MessageOnlyParent;
+            CreateHandle(parameters);
+            registered = RegisterHotKey(Handle, HotKeyId, ModNoRepeat, VkEscape);
+            if (!registered) LastError = Marshal.GetLastWin32Error();
+        }
+
+        public bool IsRegistered { get { return registered; } }
+
+        public int LastError { get; private set; }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WmHotKey && message.WParam.ToInt64() == HotKeyId)
+            {
+                if (!target.IsDisposed && target.Visible)
+                {
+                    target.DialogResult = DialogResult.Cancel;
+                    target.Close();
+                }
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        public void Dispose()
+        {
+            if (registered)
+            {
+                UnregisterHotKey(Handle, HotKeyId);
+                registered = false;
+            }
+            if (Handle != IntPtr.Zero) DestroyHandle();
+        }
+    }
+
+}
+'@
+    Write-DebugLine 'native-ready'
+}
+
+function Enable-DpiAwareness {
+    # Per-monitor v2 keeps screen coordinates and captured pixels in physical units.
+    try {
+        if ([ScreenOcrNative.Dpi]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))) {
+            Write-DebugLine 'dpi per-monitor-v2'
+            return
+        }
+    } catch {}
+    [void][ScreenOcrNative.Dpi]::SetProcessDPIAware()
+    Write-DebugLine 'dpi system-aware fallback'
+}
+
 function Wait-WinRtOperation {
     param($Operation, [Type]$ResultType)
     $task = $script:AsTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
@@ -32,44 +170,18 @@ function Wait-WinRtOperation {
     return $task.Result
 }
 
-function New-CompatibleBitmap {
-    param([System.Drawing.Image]$Source)
-    if ($Source.Width -lt 1 -or $Source.Height -lt 1) { throw 'The image has invalid dimensions.' }
-    if ($Source.Width -gt $script:MaxSourceDimension -or $Source.Height -gt $script:MaxSourceDimension -or
-        ([long]$Source.Width * [long]$Source.Height) -gt $script:MaxSourcePixels) {
-        throw 'SCREENOCR_IMAGE_TOO_LARGE'
-    }
-
-    $width = $Source.Width
-    $height = $Source.Height
-    $maxDimension = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
-    if ($width -gt $maxDimension -or $height -gt $maxDimension) {
-        $ratio = [Math]::Min($maxDimension / [double]$width, $maxDimension / [double]$height)
-        $width = [Math]::Max(1, [int][Math]::Floor($width * $ratio))
-        $height = [Math]::Max(1, [int][Math]::Floor($height * $ratio))
-    }
-
-    $bitmap = New-Object System.Drawing.Bitmap ($width, $height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
-    $graphics = $null
-    try {
-        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        $graphics.Clear([System.Drawing.Color]::White)
-        $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-        $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $graphics.DrawImage($Source, 0, 0, $width, $height)
-        return $bitmap
-    }
-    catch {
-        $bitmap.Dispose()
-        throw
-    }
-    finally {
-        if ($graphics) { $graphics.Dispose() }
-    }
+function Get-FittedSize {
+    param([int]$Width, [int]$Height, [int]$MaxDimension)
+    if ($Width -le $MaxDimension -and $Height -le $MaxDimension) { return @($Width, $Height) }
+    $ratio = [Math]::Min($MaxDimension / [double]$Width, $MaxDimension / [double]$Height)
+    $fittedWidth = [Math]::Max(1, [Math]::Min($MaxDimension, [int][Math]::Floor($Width * $ratio)))
+    $fittedHeight = [Math]::Max(1, [Math]::Min($MaxDimension, [int][Math]::Floor($Height * $ratio)))
+    return @($fittedWidth, $fittedHeight)
 }
 
 function Resize-Bitmap {
-    param([System.Drawing.Bitmap]$Source, [int]$Width, [int]$Height)
+    # Draws the source onto a new opaque 32bpp bitmap with a white background.
+    param([System.Drawing.Image]$Source, [int]$Width, [int]$Height)
     $width = [Math]::Max(1, $Width)
     $height = [Math]::Max(1, $Height)
     $dest = New-Object System.Drawing.Bitmap ($width, $height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -91,8 +203,41 @@ function Resize-Bitmap {
     }
 }
 
+function New-CompatibleBitmap {
+    # Validates an untrusted clipboard image and converts it to an opaque bitmap
+    # no larger than the OCR engine accepts.
+    param([System.Drawing.Image]$Source)
+    if ($Source.Width -lt 1 -or $Source.Height -lt 1) { throw 'The image has invalid dimensions.' }
+    if ($Source.Width -gt $script:MaxSourceDimension -or $Source.Height -gt $script:MaxSourceDimension -or
+        ([long]$Source.Width * [long]$Source.Height) -gt $script:MaxSourcePixels) {
+        throw 'SCREENOCR_IMAGE_TOO_LARGE'
+    }
+    $width, $height = Get-FittedSize $Source.Width $Source.Height ([Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
+    return Resize-Bitmap $Source $width $height
+}
+
+function Set-ImageOrientation {
+    # Applies the EXIF orientation of a decoded file so photos are recognized upright.
+    param([System.Drawing.Image]$Image)
+    if (@($Image.PropertyIdList) -notcontains 0x0112) { return }
+    $value = $Image.GetPropertyItem(0x0112).Value
+    if (-not $value -or $value.Length -lt 2) { return }
+    $rotation = switch ([BitConverter]::ToUInt16($value, 0)) {
+        2 { [System.Drawing.RotateFlipType]::RotateNoneFlipX }
+        3 { [System.Drawing.RotateFlipType]::Rotate180FlipNone }
+        4 { [System.Drawing.RotateFlipType]::Rotate180FlipX }
+        5 { [System.Drawing.RotateFlipType]::Rotate90FlipX }
+        6 { [System.Drawing.RotateFlipType]::Rotate90FlipNone }
+        7 { [System.Drawing.RotateFlipType]::Rotate270FlipX }
+        8 { [System.Drawing.RotateFlipType]::Rotate270FlipNone }
+        default { $null }
+    }
+    if ($null -ne $rotation) { $Image.RotateFlip($rotation) }
+}
+
 function New-OcrEngine {
     param([string]$LanguageTag)
+    Initialize-WinRt
     if ($LanguageTag -eq 'auto') {
         return [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     }
@@ -134,9 +279,7 @@ function Invoke-Ocr {
     try {
         $maxDimension = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
         if ($Bitmap.Width -gt $maxDimension -or $Bitmap.Height -gt $maxDimension) {
-            $ratio = [Math]::Min($maxDimension / [double]$Bitmap.Width, $maxDimension / [double]$Bitmap.Height)
-            $width = [Math]::Max(1, [Math]::Min($maxDimension, [int][Math]::Floor($Bitmap.Width * $ratio)))
-            $height = [Math]::Max(1, [Math]::Min($maxDimension, [int][Math]::Floor($Bitmap.Height * $ratio)))
+            $width, $height = Get-FittedSize $Bitmap.Width $Bitmap.Height $maxDimension
             $work = Resize-Bitmap $Bitmap $width $height
             $ownsWork = $true
         }
@@ -145,8 +288,9 @@ function Invoke-Ocr {
             $ownsWork = $true
         }
 
+        # BMP avoids compressing and decompressing the image just to hand it to the decoder.
         $stream = New-Object System.IO.MemoryStream
-        $work.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+        $work.Save($stream, [System.Drawing.Imaging.ImageFormat]::Bmp)
         $stream.Position = 0
         $randomAccessStream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($stream)
         $decoder = Wait-WinRtOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($randomAccessStream)) ([Windows.Graphics.Imaging.BitmapDecoder])
@@ -154,6 +298,7 @@ function Invoke-Ocr {
         $result = Wait-WinRtOperation ($engine.RecognizeAsync($softwareBitmap)) ([Windows.Media.Ocr.OcrResult])
         $lines = @($result.Lines | ForEach-Object { Normalize-OcrLine $_.Text $engine.RecognizerLanguage.LanguageTag })
         $separator = if ($JoinLines) { ' ' } else { "`n" }
+        Write-DebugLine 'ocr-done'
         return $lines -join $separator
     }
     finally {
@@ -172,6 +317,7 @@ function Get-VirtualScreenBitmap {
     try {
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         $graphics.CopyFromScreen($bounds.X, $bounds.Y, 0, 0, $bitmap.Size)
+        Write-DebugLine "captured $($bounds.Width)x$($bounds.Height) at $($bounds.X),$($bounds.Y)"
         return $bitmap
     }
     catch {
@@ -206,7 +352,9 @@ function Select-ScreenRegion {
     $form = New-Object System.Windows.Forms.Form
     $dimBrush = $null
     $borderPen = $null
+    $escapeHotKey = $null
     try {
+        $form.Text = 'ScreenOCR selection'
         $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
         $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
         $form.Bounds = $bounds
@@ -255,6 +403,7 @@ function Select-ScreenRegion {
                 $sender.DialogResult = [System.Windows.Forms.DialogResult]::OK; $sender.Close()
             }
         })
+        # Fallback when the Escape hot key is unavailable and the overlay has focus.
         $form.Add_KeyDown({ param($sender, $event) if ($event.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $sender.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; $sender.Close() } })
         $form.Add_Shown({
             param($sender, $event)
@@ -267,30 +416,19 @@ function Select-ScreenRegion {
                 }
             }.GetNewClosure()
             [void]$overlay.BeginInvoke([System.Action]$requestFocus)
+            Write-DebugLine 'overlay-shown'
         })
-        $escapeTimer = New-Object System.Windows.Forms.Timer
-        $escapeTimer.Interval = 30
-        try {
-            $escapeTimer.Add_Tick({
-                if ($form.Visible -and -not $form.IsDisposed -and
-                    [ScreenOcrNative.Dpi]::GetAsyncKeyState(27) -lt 0) {
-                    $escapeTimer.Stop()
-                    $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-                    $form.Close()
-                }
-            })
-            $escapeTimer.Start()
-            $dialogResult = $form.ShowDialog()
+        $escapeHotKey = [ScreenOcrNative.EscapeHotKey]::new($form)
+        if (-not $escapeHotKey.IsRegistered) {
+            Write-DebugLine "escape-hotkey unavailable (Win32 error $($escapeHotKey.LastError)); Escape works after clicking the overlay"
         }
-        finally {
-            $escapeTimer.Stop()
-            $escapeTimer.Dispose()
-        }
+        $dialogResult = $form.ShowDialog()
         if ($dialogResult -ne [System.Windows.Forms.DialogResult]::OK -or -not $state.Done) { return $null }
         if ($state.Selection.Width -lt 3 -or $state.Selection.Height -lt 3) { return $null }
         return $state.Selection
     }
     finally {
+        if ($escapeHotKey) { $escapeHotKey.Dispose() }
         if ($dimBrush) { $dimBrush.Dispose() }
         if ($borderPen) { $borderPen.Dispose() }
         $form.Dispose()
@@ -334,6 +472,7 @@ function Read-ClipboardBitmapOnce {
             }
             try {
                 $image = [System.Drawing.Image]::FromStream($stream, $true, $true)
+                Set-ImageOrientation $image
                 return @{ Kind = 'image'; Bitmap = (New-CompatibleBitmap $image) }
             }
             catch {
@@ -363,18 +502,9 @@ function Get-ClipboardBitmap {
 $exitCode = 0
 try {
     if (-not $ListLanguages -and -not $Mode) { throw 'Mode is required.' }
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $null = [Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]
-    $null = [Windows.Globalization.Language,Windows.Foundation,ContentType=WindowsRuntime]
-    $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime]
-    $script:AsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-    if (-not $script:AsTaskGeneric) { throw 'Windows Runtime initialization failed.' }
 
     if ($ListLanguages) {
+        Initialize-WinRt
         $available = @([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object {
             @{ tag = $_.LanguageTag; displayName = $_.DisplayName }
         })
@@ -382,23 +512,23 @@ try {
         exit 0
     }
 
-    Add-Type -Namespace ScreenOcrNative -Name Dpi -MemberDefinition @'
-[DllImport("user32.dll")]
-public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-[DllImport("user32.dll")]
-public static extern bool SetProcessDPIAware();
-[DllImport("user32.dll")]
-public static extern short GetAsyncKeyState(int virtualKey);
-'@
-    try {
-        if (-not [ScreenOcrNative.Dpi]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))) { [void][ScreenOcrNative.Dpi]::SetProcessDPIAware() }
-    } catch { [void][ScreenOcrNative.Dpi]::SetProcessDPIAware() }
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    Write-DebugLine 'forms-ready'
+    $capturesScreen = $Mode -ne 'clipboard'
+    if ($capturesScreen) {
+        Initialize-NativeMethods
+        Enable-DpiAwareness
+    }
+    else {
+        Initialize-WinRt
+    }
 
     $bitmap = $null
     try {
         $captureMutex = $null
         try {
-            if ($Mode -eq 'area' -or $Mode -eq 'fullscreen') {
+            if ($capturesScreen) {
                 $captureMutex = Enter-CaptureMutex
             }
             if ($Mode -eq 'area') {
@@ -407,6 +537,7 @@ public static extern short GetAsyncKeyState(int virtualKey);
                     $selection = Select-ScreenRegion $frozen
                     if (-not $selection) { throw 'SCREENOCR_CANCELLED' }
                     $bitmap = $frozen.Clone($selection, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                    Write-DebugLine "selected $($selection.Width)x$($selection.Height)"
                 } finally { $frozen.Dispose() }
             } elseif ($Mode -eq 'fullscreen') {
                 $bitmap = Get-VirtualScreenBitmap
@@ -420,7 +551,7 @@ public static extern short GetAsyncKeyState(int virtualKey);
         }
         finally {
             # The overlay is closed and the captured pixels are independent of the screen.
-            # Allow the next capture while OCR processes this bitmap.
+            # Allow the next capture while this bitmap is processed.
             if ($captureMutex) {
                 try { $captureMutex.ReleaseMutex() }
                 finally { $captureMutex.Dispose() }
@@ -435,27 +566,21 @@ public static extern short GetAsyncKeyState(int virtualKey);
     }
 }
 catch {
-    if ($_.Exception.Message -eq 'SCREENOCR_CANCELLED') { $exitCode = 2 }
-    elseif ($_.Exception.Message -eq 'OCR_LANGUAGE_UNAVAILABLE') { $exitCode = 3 }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_EMPTY') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-empty' }; $exitCode = 4
+    $clipboardCodes = @{
+        'SCREENOCR_CLIPBOARD_EMPTY' = 'clipboard-empty'
+        'SCREENOCR_CLIPBOARD_UNSUPPORTED' = 'clipboard-unsupported'
+        'SCREENOCR_CLIPBOARD_CORRUPT' = 'clipboard-corrupt'
+        'SCREENOCR_CLIPBOARD_BUSY' = 'clipboard-busy'
+        'SCREENOCR_CLIPBOARD_TOO-LARGE' = 'clipboard-too-large'
+        'SCREENOCR_CLIPBOARD_UNREADABLE' = 'clipboard-unreadable'
     }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_UNSUPPORTED') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-unsupported' }; $exitCode = 4
+    $message = $_.Exception.Message
+    if ($message -eq 'SCREENOCR_CANCELLED') { $exitCode = 2 }
+    elseif ($message -eq 'OCR_LANGUAGE_UNAVAILABLE') { $exitCode = 3 }
+    elseif ($clipboardCodes.ContainsKey($message)) {
+        Write-ProtocolJson @{ status = 'error'; code = $clipboardCodes[$message] }; $exitCode = 4
     }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_CORRUPT') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-corrupt' }; $exitCode = 4
-    }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_BUSY') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-busy' }; $exitCode = 4
-    }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_TOO-LARGE') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-too-large' }; $exitCode = 4
-    }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CLIPBOARD_UNREADABLE') {
-        Write-ProtocolJson @{ status = 'error'; code = 'clipboard-unreadable' }; $exitCode = 4
-    }
-    elseif ($_.Exception.Message -eq 'SCREENOCR_CAPTURE_BUSY') {
+    elseif ($message -eq 'SCREENOCR_CAPTURE_BUSY') {
         Write-ProtocolJson @{ status = 'error'; code = 'capture-busy' }; $exitCode = 6
     }
     else { $exitCode = 5; [Console]::Error.WriteLine($_.Exception.ToString()) }

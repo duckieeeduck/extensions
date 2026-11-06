@@ -711,3 +711,51 @@ test("barcode reports macOS limitation on Windows without loading Swift", async 
   );
   assert.match(win.calls.at(-1)[1], /only on macOS/);
 });
+
+for (const [label, processError, stderr, message] of [
+  ["Constrained Language mode", { code: 7 }, "", /Constrained Language mode/],
+  [
+    "a blocked execution policy",
+    { code: 1 },
+    "File C:\\ocr.ps1 cannot be loaded.\r\n    + FullyQualifiedErrorId : UnauthorizedAccess",
+    /execution policy/,
+  ],
+  [
+    "a policy-blocked PowerShell start",
+    { code: "EACCES" },
+    "",
+    /prevented PowerShell from starting/,
+  ],
+  [
+    "an unrelated helper failure",
+    { code: 5 },
+    "System.UnauthorizedAccessException: Access denied",
+    /^Windows text recognition failed\.$/,
+  ],
+]) {
+  test(`Windows reports ${label} specifically`, async () => {
+    const outcome = await createHost({ processError, stdout: "", stderr })
+      .load("src/ocr/windows.ts")
+      .recognizeWindows("fullscreen");
+    assert.equal(outcome.status, "error");
+    assert.match(outcome.message, message);
+  });
+}
+
+test("Windows requests helper diagnostics only in development builds", async (t) => {
+  const logged = [];
+  t.mock.method(console, "error", (...args) => logged.push(args.join(" ")));
+
+  const production = createHost({ stderr: "screenocr 10ms forms-ready" });
+  await production.load("src/ocr/windows.ts").recognizeWindows("fullscreen");
+  assert.equal(production.calls[0][3].env, undefined);
+  assert.deepEqual(logged, []);
+
+  const development = createHost({
+    isDevelopment: true,
+    stderr: "screenocr 10ms forms-ready",
+  });
+  await development.load("src/ocr/windows.ts").recognizeWindows("fullscreen");
+  assert.equal(development.calls[0][3].env.SCREENOCR_DEBUG, "1");
+  assert.deepEqual(logged, ["ScreenOCR helper: screenocr 10ms forms-ready"]);
+});

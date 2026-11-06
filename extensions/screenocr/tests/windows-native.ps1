@@ -1,6 +1,7 @@
 #requires -Version 5.1
 param(
-    [switch]$RequireOcr
+    [switch]$RequireOcr,
+    [switch]$RequireDesktop
 )
 
 Set-StrictMode -Version 2.0
@@ -62,7 +63,7 @@ function ConvertFrom-CodePoints {
 }
 
 function Invoke-HelperProcess {
-    param([string]$ScriptArguments, [string]$ScriptFile = $helperPath)
+    param([string]$ScriptArguments, [string]$ScriptFile = $helperPath, [hashtable]$Environment = @{})
 
     $powerShellPath = Join-Path $PSHOME 'powershell.exe'
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -74,6 +75,7 @@ function Invoke-HelperProcess {
     $startInfo.RedirectStandardError = $true
     $startInfo.StandardOutputEncoding = New-Object System.Text.UTF8Encoding $false
     $startInfo.StandardErrorEncoding = New-Object System.Text.UTF8Encoding $false
+    foreach ($name in $Environment.Keys) { $startInfo.EnvironmentVariables[$name] = [string]$Environment[$name] }
 
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $startInfo
@@ -114,14 +116,23 @@ $functionAsts = @($helperAst.FindAll({
     $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
 }, $true))
 $requiredFunctions = @(
+    'Write-DebugLine',
+    'Initialize-WinRt',
+    'Initialize-NativeMethods',
     'Wait-WinRtOperation',
+    'Get-FittedSize',
     'New-CompatibleBitmap',
     'Resize-Bitmap',
+    'Set-ImageOrientation',
     'New-OcrEngine',
     'Normalize-OcrLine',
     'Invoke-Ocr',
     'Enter-CaptureMutex'
 )
+# Script-scope state the dot-sourced helper functions expect.
+$script:DebugOutput = $false
+$script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
+$script:AsTaskGeneric = $null
 
 Invoke-Test 'helper parses as Windows PowerShell source' {
     Assert-Equal $parseErrors.Count 0 'The helper has parser errors.'
@@ -175,6 +186,34 @@ Invoke-Test 'CJK normalization preserves meaningful boundaries' {
     Assert-Equal (Normalize-OcrLine $tabbed 'zh-Hans') $tabbed 'Tab boundaries changed.'
     $nonBreaking = ([string]$han[0]) + ([char]0x00A0) + ([string]$han[1])
     Assert-Equal (Normalize-OcrLine $nonBreaking 'zh-Hans') $nonBreaking 'Non-breaking spaces changed.'
+}
+
+Invoke-Test 'fitted sizes preserve aspect ratio within the limit' {
+    $width, $height = Get-FittedSize 4000 1000 2000
+    Assert-Equal $width 2000 'Fitted width was wrong.'
+    Assert-Equal $height 500 'Fitted height was wrong.'
+    $width, $height = Get-FittedSize 300 200 2000
+    Assert-Equal $width 300 'An image within the limit was resized.'
+    Assert-Equal $height 200 'An image within the limit was resized.'
+    $width, $height = Get-FittedSize 100000 1 2000
+    Assert-Equal $height 1 'An extreme aspect ratio produced a zero dimension.'
+}
+
+Invoke-Test 'EXIF orientation is applied to copied photo files' {
+    Add-Type -AssemblyName System.Drawing
+    $photo = New-Object System.Drawing.Bitmap (30, 10)
+    try {
+        $item = [System.Runtime.Serialization.FormatterServices]::GetUninitializedObject([System.Drawing.Imaging.PropertyItem])
+        $item.Id = 0x0112
+        $item.Type = 3
+        $item.Len = 2
+        $item.Value = [byte[]](6, 0)
+        $photo.SetPropertyItem($item)
+        Set-ImageOrientation $photo
+        Assert-Equal $photo.Width 10 'Orientation 6 was not rotated.'
+        Assert-Equal $photo.Height 30 'Orientation 6 was not rotated.'
+    }
+    finally { $photo.Dispose() }
 }
 
 Invoke-Test 'bitmap resize clamps zero-sized requests' {
@@ -277,6 +316,94 @@ Invoke-Test 'capture mutex accepts an abandoned owner while its named object rem
         if ($holder) { $holder.Dispose() }
         $keepAlive.Dispose()
     }
+}
+
+Invoke-Test 'debug diagnostics stay on stderr and are off by default' {
+    $quiet = Invoke-HelperProcess '-ListLanguages'
+    Assert-True ([string]::IsNullOrWhiteSpace($quiet.Stderr)) 'Diagnostics were written without SCREENOCR_DEBUG.'
+    $verbose = Invoke-HelperProcess '-ListLanguages' $helperPath @{ SCREENOCR_DEBUG = '1' }
+    Assert-Equal $verbose.ExitCode 0 'Language inventory failed with diagnostics enabled.'
+    Assert-True ($verbose.Stderr -match 'winrt-ready') 'Diagnostics did not report Windows Runtime initialization.'
+    Assert-Equal (($verbose.Stdout.Trim() | ConvertFrom-Json).status) 'languages' 'Diagnostics changed the protocol output.'
+}
+
+Invoke-Test 'Constrained Language mode is reported without running the helper' {
+    $escapedPath = $helperPath.Replace("'", "''")
+    $command = "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$escapedPath' -Mode fullscreen; exit `$LASTEXITCODE"
+    $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($command))
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $encoded
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'The constrained helper did not exit within 30 seconds.' }
+        Assert-Equal $process.ExitCode 7 "Constrained Language mode returned the wrong exit code: $($stderrTask.Result)"
+        $payload = $stdoutTask.Result.Trim() | ConvertFrom-Json
+        Assert-Equal $payload.code 'restricted-language' 'Constrained Language mode returned the wrong protocol code.'
+    }
+    finally { $process.Dispose() }
+}
+
+Invoke-Test 'Escape cancels the selection overlay without keyboard focus and releases the key' {
+    Add-Type -AssemblyName System.Windows.Forms
+    if (-not ('ScreenOcrTest.Windows' -as [type])) {
+        Add-Type -Namespace ScreenOcrTest -Name Windows -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr FindWindow(string className, string windowName);
+[DllImport("user32.dll")]
+public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
+[DllImport("user32.dll")]
+public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+'@
+    }
+    $powerShellPath = Join-Path $PSHOME 'powershell.exe'
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $powerShellPath
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "' + $helperPath + '" -Mode area'
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        $overlay = [IntPtr]::Zero
+        while ($timer.Elapsed.TotalSeconds -lt 20 -and -not $process.HasExited -and $overlay -eq [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 100
+            $overlay = [ScreenOcrTest.Windows]::FindWindow($null, 'ScreenOCR selection')
+        }
+        if ($overlay -eq [IntPtr]::Zero) {
+            if (-not $process.HasExited) { $process.Kill() }
+            $process.WaitForExit()
+            $reason = "The selection overlay did not appear (exit $($process.ExitCode)): $($stderrTask.Result.Trim())"
+            if ($RequireDesktop) { throw $reason }
+            Skip-CurrentTest "No interactive desktop. $reason"
+            return
+        }
+        # Deliberately send no click and set no focus: the hot key must work without them.
+        Start-Sleep -Milliseconds 300
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        if (-not $process.WaitForExit(10000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Escape did not close the selection overlay.'
+        }
+        Assert-Equal $process.ExitCode 2 "Escape did not report cancellation: $($stderrTask.Result)"
+        Assert-True ([string]::IsNullOrWhiteSpace($stdoutTask.Result)) 'Cancellation wrote a protocol payload.'
+        $probeId = 0x5350
+        $available = [ScreenOcrTest.Windows]::RegisterHotKey([IntPtr]::Zero, $probeId, 0x4000, 0x1B)
+        if ($available) { [void][ScreenOcrTest.Windows]::UnregisterHotKey([IntPtr]::Zero, $probeId) }
+        Assert-True $available 'The Escape hot key remained registered after the overlay closed.'
+    }
+    finally { $process.Dispose() }
 }
 
 Invoke-Test 'invalid language arguments are rejected before helper execution' {

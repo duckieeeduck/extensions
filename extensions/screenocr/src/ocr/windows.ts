@@ -29,9 +29,27 @@ type ErrorPayload = {
     | "clipboard-unreadable";
 };
 
+// Exit codes of assets/ocr.ps1; keep both lists in sync.
+export const HELPER_EXIT = {
+  cancelled: 2,
+  languageUnavailable: 3,
+  clipboardInput: 4,
+  failed: 5,
+  captureBusy: 6,
+  restrictedLanguage: 7,
+} as const;
+
 const MAX_OUTPUT_BYTES = 1024 * 1024 * 8;
 const PROCESS_TIMEOUT_MS = 90_000;
+const SELECTION_TIMEOUT_MS = 300_000;
 const LANGUAGE_TAG = /^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3})$/;
+
+const RESTRICTED_LANGUAGE_MESSAGE =
+  "Your organization runs PowerShell in Constrained Language mode, which blocks the ScreenOCR helper. ScreenOCR cannot run on this device unless your administrator allows it.";
+const EXECUTION_POLICY_MESSAGE =
+  "Your organization's PowerShell execution policy blocks the ScreenOCR helper script.";
+const SPAWN_BLOCKED_MESSAGE =
+  "Windows prevented PowerShell from starting. Your organization may block it.";
 
 class ProtocolError extends Error {}
 
@@ -57,6 +75,7 @@ function invokeHelper(
   arguments_: string[],
   timeout = PROCESS_TIMEOUT_MS,
 ): Promise<{ stdout: string; stderr: string }> {
+  const isDevelopment = environment.isDevelopment === true;
   return new Promise((resolve, reject) => {
     execFile(
       powershellPath(),
@@ -76,8 +95,15 @@ function invokeHelper(
         windowsHide: true,
         timeout,
         maxBuffer: MAX_OUTPUT_BYTES,
+        // Development builds ask the helper for timing and DPI diagnostics on stderr.
+        ...(isDevelopment
+          ? { env: { ...process.env, SCREENOCR_DEBUG: "1" } }
+          : {}),
       },
       (error, stdout, stderr) => {
+        if (isDevelopment && stderr.trim()) {
+          console.error(`ScreenOCR helper: ${stderr.trim().slice(0, 4000)}`);
+        }
         if (error) {
           reject(Object.assign(error, { stdout, stderr }));
           return;
@@ -111,6 +137,10 @@ function parsePayload<T>(stdout: string): T {
   return value as T;
 }
 
+function hasExactKeys(value: object, keys: string[]): boolean {
+  return Object.keys(value).sort().join(",") === [...keys].sort().join(",");
+}
+
 function processError(error: unknown, language?: string): RecognitionOutcome {
   if (error instanceof ProtocolError)
     return { status: "error", message: error.message };
@@ -119,6 +149,8 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
   ) as NodeJS.ErrnoException & {
     killed?: boolean;
     signal?: string | null;
+    stdout?: string;
+    stderr?: string;
   };
   if (processFailure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
     return {
@@ -132,8 +164,8 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
 
   const exitCode =
     typeof processFailure.code === "number" ? processFailure.code : undefined;
-  if (exitCode === 2) return { status: "cancelled" };
-  if (exitCode === 3) {
+  if (exitCode === HELPER_EXIT.cancelled) return { status: "cancelled" };
+  if (exitCode === HELPER_EXIT.languageUnavailable) {
     return {
       status: "error",
       message:
@@ -142,11 +174,9 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
           : "Windows could not create an OCR engine from your profile languages.",
     };
   }
-  if (exitCode === 4) {
+  if (exitCode === HELPER_EXIT.clipboardInput) {
     try {
-      const payload = parsePayload<ErrorPayload>(
-        (processFailure as { stdout?: string }).stdout || "",
-      );
+      const payload = parsePayload<ErrorPayload>(processFailure.stdout || "");
       const messages: Record<ErrorPayload["code"], string> = {
         "clipboard-empty": "The clipboard does not contain an image.",
         "clipboard-unsupported":
@@ -159,7 +189,7 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
       };
       if (
         payload.status === "error" &&
-        Object.keys(payload).sort().join(",") === "code,status" &&
+        hasExactKeys(payload, ["code", "status"]) &&
         typeof payload.code === "string" &&
         Object.hasOwn(messages, payload.code)
       ) {
@@ -173,18 +203,36 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
       message: "The clipboard does not contain a supported image.",
     };
   }
-  if (exitCode === 6) {
+  if (exitCode === HELPER_EXIT.captureBusy) {
     return {
       status: "error",
       message:
         "Another Windows screen capture is already in progress. Finish or cancel it, then try again.",
     };
   }
+  if (exitCode === HELPER_EXIT.restrictedLanguage) {
+    return { status: "error", message: RESTRICTED_LANGUAGE_MESSAGE };
+  }
   if (processFailure.code === "ENOENT") {
     return {
       status: "error",
       message: "Windows PowerShell 5.1 could not be started.",
     };
+  }
+  if (
+    processFailure.code === "EACCES" ||
+    processFailure.code === "EPERM" ||
+    processFailure.code === "UNKNOWN"
+  ) {
+    return { status: "error", message: SPAWN_BLOCKED_MESSAGE };
+  }
+  // PowerShell refuses to load a script blocked by execution policy before the
+  // helper runs. The error identifiers below are not localized.
+  if (
+    exitCode !== HELPER_EXIT.failed &&
+    /PSSecurityException|UnauthorizedAccess/.test(processFailure.stderr || "")
+  ) {
+    return { status: "error", message: EXECUTION_POLICY_MESSAGE };
   }
   return { status: "error", message: "Windows text recognition failed." };
 }
@@ -222,14 +270,14 @@ export async function getAvailableWindowsLanguages(): Promise<
   const seenTags = new Set<string>();
   if (
     payload.status !== "languages" ||
-    Object.keys(payload).sort().join(",") !== "languages,status" ||
+    !hasExactKeys(payload, ["languages", "status"]) ||
     !Array.isArray(payload.languages) ||
     payload.languages.some((language) => {
       if (
         !language ||
         typeof language !== "object" ||
         Array.isArray(language) ||
-        Object.keys(language).sort().join(",") !== "displayName,tag" ||
+        !hasExactKeys(language, ["displayName", "tag"]) ||
         typeof language.tag !== "string" ||
         !LANGUAGE_TAG.test(language.tag) ||
         language.tag === "auto" ||
@@ -273,16 +321,16 @@ export async function recognizeWindows(
 
     const { stdout } = await invokeHelper(
       arguments_,
-      mode === "area" ? 300_000 : PROCESS_TIMEOUT_MS,
+      mode === "area" ? SELECTION_TIMEOUT_MS : PROCESS_TIMEOUT_MS,
     );
     const payload = parsePayload<RecognitionPayload>(stdout);
-    if (payload.status === "no-text" && Object.keys(payload).length === 1)
+    if (payload.status === "no-text" && hasExactKeys(payload, ["status"]))
       return { status: "no-text" };
     if (
       payload.status === "recognized" &&
       typeof payload.text === "string" &&
       payload.text.trim().length > 0 &&
-      Object.keys(payload).sort().join(",") === "status,text"
+      hasExactKeys(payload, ["status", "text"])
     ) {
       return { status: "recognized", text: payload.text };
     }
