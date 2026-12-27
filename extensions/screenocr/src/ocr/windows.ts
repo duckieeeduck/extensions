@@ -22,6 +22,7 @@ type ErrorPayload = {
   status: "error";
   code:
     | "clipboard-empty"
+    | "clipboard-network-path"
     | "clipboard-unsupported"
     | "clipboard-corrupt"
     | "clipboard-busy"
@@ -30,7 +31,7 @@ type ErrorPayload = {
 };
 
 // Exit codes of assets/ocr.ps1; keep both lists in sync.
-export const HELPER_EXIT = {
+const HELPER_EXIT = {
   cancelled: 2,
   languageUnavailable: 3,
   clipboardInput: 4,
@@ -45,9 +46,9 @@ const SELECTION_TIMEOUT_MS = 300_000;
 const LANGUAGE_TAG = /^(auto|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3})$/;
 
 const RESTRICTED_LANGUAGE_MESSAGE =
-  "Your organization runs PowerShell in Constrained Language mode, which blocks the ScreenOCR helper. ScreenOCR cannot run on this device unless your administrator allows it.";
+  "A security policy on this PC runs PowerShell in Constrained Language mode, which blocks the ScreenOCR helper. If your organization manages this PC, ask your administrator.";
 const EXECUTION_POLICY_MESSAGE =
-  "Your organization's PowerShell execution policy blocks the ScreenOCR helper script.";
+  "The PowerShell execution policy on this PC blocks the ScreenOCR helper script.";
 const SPAWN_BLOCKED_MESSAGE =
   "Windows prevented PowerShell from starting. Your organization may block it.";
 
@@ -179,6 +180,8 @@ function processError(error: unknown, language?: string): RecognitionOutcome {
       const payload = parsePayload<ErrorPayload>(processFailure.stdout || "");
       const messages: Record<ErrorPayload["code"], string> = {
         "clipboard-empty": "The clipboard does not contain an image.",
+        "clipboard-network-path":
+          "ScreenOCR does not open files copied from a network location. Copy the file to this PC first.",
         "clipboard-unsupported":
           "The copied file is not a supported image format.",
         "clipboard-corrupt": "The copied image file could not be decoded.",

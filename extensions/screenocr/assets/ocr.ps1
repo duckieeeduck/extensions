@@ -89,22 +89,28 @@ namespace ScreenOcrNative
     // Registers Escape as a hot key for the lifetime of this object and cancels the
     // target form when it is pressed. Windows does not always give a newly shown
     // overlay keyboard focus; the hot key works without focus and keeps Escape from
-    // reaching the application underneath while the overlay is open.
+    // reaching the application underneath while the overlay is open. If another program
+    // already owns the hot key, the key state is polled instead.
     public sealed class EscapeHotKey : NativeWindow, IDisposable
     {
         private const int WmHotKey = 0x0312;
         private const int HotKeyId = 0x534F;
         private const uint ModNoRepeat = 0x4000;
         private const uint VkEscape = 0x1B;
+        private const int PollIntervalMs = 30;
         private static readonly IntPtr MessageOnlyParent = new IntPtr(-3);
         private readonly Form target;
         private bool registered;
+        private Timer pollTimer;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint virtualKey);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int virtualKey);
 
         public EscapeHotKey(Form target)
         {
@@ -114,10 +120,17 @@ namespace ScreenOcrNative
             parameters.Parent = MessageOnlyParent;
             CreateHandle(parameters);
             registered = RegisterHotKey(Handle, HotKeyId, ModNoRepeat, VkEscape);
-            if (!registered) LastError = Marshal.GetLastWin32Error();
+            if (registered) return;
+            LastError = Marshal.GetLastWin32Error();
+            pollTimer = new Timer();
+            pollTimer.Interval = PollIntervalMs;
+            pollTimer.Tick += delegate { if (GetAsyncKeyState((int)VkEscape) < 0) CancelTarget(); };
+            pollTimer.Start();
         }
 
         public bool IsRegistered { get { return registered; } }
+
+        public bool IsPolling { get { return pollTimer != null; } }
 
         public int LastError { get; private set; }
 
@@ -125,14 +138,17 @@ namespace ScreenOcrNative
         {
             if (message.Msg == WmHotKey && message.WParam.ToInt64() == HotKeyId)
             {
-                if (!target.IsDisposed && target.Visible)
-                {
-                    target.DialogResult = DialogResult.Cancel;
-                    target.Close();
-                }
+                CancelTarget();
                 return;
             }
             base.WndProc(ref message);
+        }
+
+        private void CancelTarget()
+        {
+            if (target.IsDisposed || !target.Visible) return;
+            target.DialogResult = DialogResult.Cancel;
+            target.Close();
         }
 
         public void Dispose()
@@ -142,10 +158,14 @@ namespace ScreenOcrNative
                 UnregisterHotKey(Handle, HotKeyId);
                 registered = false;
             }
+            if (pollTimer != null)
+            {
+                pollTimer.Dispose();
+                pollTimer = null;
+            }
             if (Handle != IntPtr.Zero) DestroyHandle();
         }
     }
-
 }
 '@
     Write-DebugLine 'native-ready'
@@ -203,15 +223,20 @@ function Resize-Bitmap {
     }
 }
 
-function New-CompatibleBitmap {
-    # Validates an untrusted clipboard image and converts it to an opaque bitmap
-    # no larger than the OCR engine accepts.
+function Assert-SourceDimensions {
     param([System.Drawing.Image]$Source)
     if ($Source.Width -lt 1 -or $Source.Height -lt 1) { throw 'The image has invalid dimensions.' }
     if ($Source.Width -gt $script:MaxSourceDimension -or $Source.Height -gt $script:MaxSourceDimension -or
         ([long]$Source.Width * [long]$Source.Height) -gt $script:MaxSourcePixels) {
         throw 'SCREENOCR_IMAGE_TOO_LARGE'
     }
+}
+
+function New-CompatibleBitmap {
+    # Validates an untrusted clipboard image and converts it to an opaque bitmap
+    # no larger than the OCR engine accepts.
+    param([System.Drawing.Image]$Source)
+    Assert-SourceDimensions $Source
     $width, $height = Get-FittedSize $Source.Width $Source.Height ([Windows.Media.Ocr.OcrEngine]::MaxImageDimension)
     return Resize-Bitmap $Source $width $height
 }
@@ -233,6 +258,14 @@ function Set-ImageOrientation {
         default { $null }
     }
     if ($null -ne $rotation) { $Image.RotateFlip($rotation) }
+}
+
+function New-UprightBitmap {
+    # Rotating decodes every pixel, so the size limit is checked before it.
+    param([System.Drawing.Image]$Source)
+    Assert-SourceDimensions $Source
+    Set-ImageOrientation $Source
+    return New-CompatibleBitmap $Source
 }
 
 function New-OcrEngine {
@@ -403,7 +436,7 @@ function Select-ScreenRegion {
                 $sender.DialogResult = [System.Windows.Forms.DialogResult]::OK; $sender.Close()
             }
         })
-        # Fallback when the Escape hot key is unavailable and the overlay has focus.
+        # Also accept Escape through normal keyboard focus.
         $form.Add_KeyDown({ param($sender, $event) if ($event.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $sender.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; $sender.Close() } })
         $form.Add_Shown({
             param($sender, $event)
@@ -420,7 +453,7 @@ function Select-ScreenRegion {
         })
         $escapeHotKey = [ScreenOcrNative.EscapeHotKey]::new($form)
         if (-not $escapeHotKey.IsRegistered) {
-            Write-DebugLine "escape-hotkey unavailable (Win32 error $($escapeHotKey.LastError)); Escape works after clicking the overlay"
+            Write-DebugLine "escape-hotkey unavailable (Win32 error $($escapeHotKey.LastError)); polling Escape instead"
         }
         $dialogResult = $form.ShowDialog()
         if ($dialogResult -ne [System.Windows.Forms.DialogResult]::OK -or -not $state.Done) { return $null }
@@ -438,6 +471,7 @@ function Select-ScreenRegion {
 function Test-LocalFilePath {
     # Pure string check: only drive-letter paths qualify. UNC, device and extended-length
     # paths, relative paths and empty strings are refused without touching the file system.
+    # A mapped network drive has a drive letter the user chose, so it is still opened.
     param([string]$Path)
     return [bool]($Path -match '^[A-Za-z]:\\')
 }
@@ -501,15 +535,16 @@ function Read-ClipboardBitmapOnce {
     if (-not [System.Windows.Forms.Clipboard]::ContainsFileDropList()) { return @{ Kind = 'empty' } }
     $files = [System.Windows.Forms.Clipboard]::GetFileDropList()
     $supported = @('.bmp', '.gif', '.jpe', '.jfif', '.jpg', '.jpeg', '.png', '.tif', '.tiff')
+    $foundNetworkPath = $false
     $foundUnsupported = $false
     $foundTooLarge = $false
     $foundUnreadable = $false
     $foundCorrupt = $false
     foreach ($file in $files) {
-        # Opening a network path contacts that server and may send the user's Windows credentials.
-        if (-not (Test-LocalFilePath $file)) { $foundUnsupported = $true; continue }
         $extension = [System.IO.Path]::GetExtension($file).ToLowerInvariant()
         if ($supported -notcontains $extension) { $foundUnsupported = $true; continue }
+        # Opening a network path contacts that server and may send the user's Windows credentials.
+        if (-not (Test-LocalFilePath $file)) { $foundNetworkPath = $true; continue }
         $stream = $null
         $image = $null
         try {
@@ -529,8 +564,7 @@ function Read-ClipboardBitmapOnce {
                 # Defense in depth: only the known raster formats are accepted.
                 $rasterGuids = @([System.Drawing.Imaging.ImageFormat]::Png, [System.Drawing.Imaging.ImageFormat]::Jpeg, [System.Drawing.Imaging.ImageFormat]::Gif, [System.Drawing.Imaging.ImageFormat]::Bmp, [System.Drawing.Imaging.ImageFormat]::Tiff).Guid
                 if ($rasterGuids -notcontains $image.RawFormat.Guid) { $foundUnsupported = $true; continue }
-                Set-ImageOrientation $image
-                return @{ Kind = 'image'; Bitmap = (New-CompatibleBitmap $image) }
+                return @{ Kind = 'image'; Bitmap = (New-UprightBitmap $image) }
             }
             catch {
                 if ($_.Exception.Message -eq 'SCREENOCR_IMAGE_TOO_LARGE') { $foundTooLarge = $true }
@@ -542,6 +576,7 @@ function Read-ClipboardBitmapOnce {
     if ($foundTooLarge) { return @{ Kind = 'too-large' } }
     if ($foundUnreadable) { return @{ Kind = 'unreadable' } }
     if ($foundCorrupt) { return @{ Kind = 'corrupt' } }
+    if ($foundNetworkPath) { return @{ Kind = 'network-path' } }
     if ($foundUnsupported) { return @{ Kind = 'unsupported' } }
     return @{ Kind = 'empty' }
 }
@@ -625,6 +660,7 @@ try {
 catch {
     $clipboardCodes = @{
         'SCREENOCR_CLIPBOARD_EMPTY' = 'clipboard-empty'
+        'SCREENOCR_CLIPBOARD_NETWORK-PATH' = 'clipboard-network-path'
         'SCREENOCR_CLIPBOARD_UNSUPPORTED' = 'clipboard-unsupported'
         'SCREENOCR_CLIPBOARD_CORRUPT' = 'clipboard-corrupt'
         'SCREENOCR_CLIPBOARD_BUSY' = 'clipboard-busy'

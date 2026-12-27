@@ -712,6 +712,17 @@ test("barcode reports macOS limitation on Windows without loading Swift", async 
   assert.match(win.calls.at(-1)[1], /only on macOS/);
 });
 
+test("Windows explains that files copied from a network location are not opened", async () => {
+  const outcome = await createHost({
+    processError: { code: 4 },
+    stdout: '{"status":"error","code":"clipboard-network-path"}',
+  })
+    .load("src/ocr/windows.ts")
+    .recognizeWindows("clipboard");
+  assert.equal(outcome.status, "error");
+  assert.match(outcome.message, /network location/);
+});
+
 for (const [label, processError, stderr, message] of [
   ["Constrained Language mode", { code: 7 }, "", /Constrained Language mode/],
   [

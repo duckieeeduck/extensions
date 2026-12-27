@@ -142,6 +142,8 @@ $requiredFunctions = @(
     'New-CompatibleBitmap',
     'Resize-Bitmap',
     'Set-ImageOrientation',
+    'Assert-SourceDimensions',
+    'New-UprightBitmap',
     'New-OcrEngine',
     'Normalize-OcrLine',
     'Invoke-Ocr',
@@ -154,6 +156,8 @@ $requiredFunctions = @(
 $script:DebugOutput = $false
 $script:Clock = [System.Diagnostics.Stopwatch]::StartNew()
 $script:AsTaskGeneric = $null
+$script:MaxSourceDimension = 32768
+$script:MaxSourcePixels = 100000000L
 
 Invoke-Test 'helper parses as Windows PowerShell source' {
     Assert-Equal $parseErrors.Count 0 'The helper has parser errors.'
@@ -235,6 +239,52 @@ Invoke-Test 'EXIF orientation is applied to copied photo files' {
         Assert-Equal $photo.Height 30 'Orientation 6 was not rotated.'
     }
     finally { $photo.Dispose() }
+}
+
+Invoke-Test 'oversized photos are refused before they are rotated' {
+    # Rotating decodes the whole image, so the size limit must be checked first.
+    Add-Type -AssemblyName System.Drawing
+    $photo = New-Object System.Drawing.Bitmap (30, 10)
+    try {
+        $item = [System.Runtime.Serialization.FormatterServices]::GetUninitializedObject([System.Drawing.Imaging.PropertyItem])
+        $item.Id = 0x0112
+        $item.Type = 3
+        $item.Len = 2
+        $item.Value = [byte[]](6, 0)
+        $photo.SetPropertyItem($item)
+        $script:MaxSourceDimension = 20
+        $failure = $null
+        try { [void](New-UprightBitmap $photo) } catch { $failure = $_.Exception.Message }
+        Assert-Equal $failure 'SCREENOCR_IMAGE_TOO_LARGE' 'An oversized photo was not refused.'
+        Assert-Equal $photo.Width 30 'An oversized photo was rotated before the size check.'
+    }
+    finally {
+        $script:MaxSourceDimension = 32768
+        $photo.Dispose()
+    }
+}
+
+Invoke-Test 'Escape falls back to polling when another program owns the hot key' {
+    Add-Type -AssemblyName System.Windows.Forms
+    Initialize-NativeMethods
+    $form = New-Object System.Windows.Forms.Form
+    $first = $null
+    $second = $null
+    try {
+        $first = [ScreenOcrNative.EscapeHotKey]::new($form)
+        if (-not $first.IsRegistered) { Skip-CurrentTest "Escape could not be registered (Win32 error $($first.LastError))."; return }
+        Assert-Equal $first.IsPolling $false 'Escape was polled although the hot key is registered.'
+        $second = [ScreenOcrNative.EscapeHotKey]::new($form)
+        Assert-Equal $second.IsRegistered $false 'The hot key was registered twice.'
+        Assert-Equal $second.IsPolling $true 'Escape is not polled when the hot key is unavailable.'
+        $second.Dispose()
+        Assert-Equal $second.IsPolling $false 'Polling continued after disposal.'
+    }
+    finally {
+        if ($second) { $second.Dispose() }
+        if ($first) { $first.Dispose() }
+        $form.Dispose()
+    }
 }
 
 Invoke-Test 'bitmap resize clamps zero-sized requests' {
@@ -645,7 +695,7 @@ Invoke-Test 'copied files on network paths are refused before opening' {
         $result = Invoke-HelperProcess '-Mode clipboard'
         Assert-Equal $result.ExitCode 4 "A copied network path was not refused: $($result.Stdout) $($result.Stderr)"
         $payload = $result.Stdout.Trim() | ConvertFrom-Json
-        Assert-Equal $payload.code 'clipboard-unsupported' 'A copied network path returned the wrong protocol code.'
+        Assert-Equal $payload.code 'clipboard-network-path' 'A copied network path returned the wrong protocol code.'
     }
     finally {
         try { [System.Windows.Forms.Clipboard]::Clear() } catch {}
