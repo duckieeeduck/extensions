@@ -36,7 +36,7 @@ Requires Windows 10 or later, following [Raycast's Windows requirements](https:/
 
 **Auto selects an OCR engine from your Windows profile languages. It does not recognize every installed language simultaneously.** Use **Select Recognition Languages** to see installed OCR languages and choose one explicitly. If that language's OCR pack is removed, recognition reports the missing pack instead of silently switching engines. Install OCR language features through Windows Settings → Time & Language → Language & Region.
 
-Windows and macOS language selections are stored separately. Windows clipboard-file recognition supports PNG, JPEG, BMP, GIF and TIFF. Clipboard files are limited to 128 MiB, decoded image dimensions to 32,768 pixels per side and 100 million pixels total; larger inputs report an error. Copied WebP files are not supported by this helper. Copy the image itself from an application that can decode it instead. Screen images are processed in memory, and oversized images are scaled to the OCR engine's limits; this can reduce small-text detail on large desktops.
+Windows and macOS language selections are stored separately. Windows clipboard-file recognition supports PNG, JPEG, BMP, GIF and TIFF, and rotates photos according to their EXIF orientation. Files copied from a network path (`\\server\share`, including `\\wsl.localhost`) are not opened, because opening one contacts that server; copy the file to your PC first. Files on a mapped network drive still work. Clipboard files are limited to 128 MiB, decoded image dimensions to 32,768 pixels per side and 100 million pixels total; larger inputs report an error. Copied WebP files are not supported by this helper. Copy the image itself from an application that can decode it instead. Screen images are processed in memory, and oversized images are scaled to the OCR engine's limits; this can reduce small-text detail on large desktops.
 
 ## Troubleshooting
 
@@ -44,6 +44,7 @@ Windows and macOS language selections are stored separately. Windows clipboard-f
 - **No image in clipboard**: copy an image or a supported image file. On macOS, a clipboard containing only text reports that it holds no image; an image that cannot be decoded reports a separate error. Corrupt or unsupported files produce a separate error.
 - **Text recognition failed**: verify screen-capture permission on macOS or that Windows policy permits the helper. The extension does not change system execution policies.
 - **Clipboard not restored after paste (macOS)**: the original contents are restored about 0.4 seconds after pasting. If the target app reads the clipboard later than that, switch to _Copy Text_.
+- **PowerShell policy message (Windows)**: Windows PowerShell runs in Constrained Language mode, a Group Policy execution policy blocks the helper script, or PowerShell is not allowed to start. The extension does not work around these policies; if your organization manages the PC, ask your administrator.
 - **Wrong language**: select the appropriate installed Windows OCR language or adjust the macOS recognition languages.
 
 The extension sends no captures or recognized text to a cloud OCR service. Copy and paste use the system clipboard, whose history or sync behavior follows your system settings.

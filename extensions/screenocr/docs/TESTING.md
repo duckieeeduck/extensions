@@ -47,7 +47,7 @@ From `extensions/screenocr` on Windows, run:
 npm run test:windows
 ```
 
-This executes Windows PowerShell 5.1 against the shipped helper. It parses the helper, tests CJK spacing and resize bounds, checks the language-inventory subprocess and exact language selection, and runs WinRT OCR against a generated text image. A Latin-script OCR language pack is required. A nonzero exit or any failed test blocks validation. Report skipped cases separately; this test does not exercise the screen-selection UI or Raycast focus.
+This executes Windows PowerShell 5.1 against the shipped helper. It parses the helper, tests CJK spacing and resize bounds, checks the language-inventory subprocess and exact language selection, and runs WinRT OCR against a generated text image. A Latin-script OCR language pack is required. A nonzero exit or any failed test blocks validation. Report skipped cases separately; apart from the Escape test, it does not exercise the screen-selection UI, and it never covers Raycast focus.
 
 ## Windows desktop verification — 19 September 2026
 
@@ -58,7 +58,7 @@ The final checkout passed **49 mocked behavior tests and 14 native Windows tests
 The desktop findings exposed and led to these fixes:
 
 - Windows development builds rejected named imports from the skipped Swift module. Namespace import/destructuring preserves the same macOS calls while allowing the Windows bundle to compile.
-- Escape only cancelled after mouse interaction. The Windows overlay now also polls the current Escape key state while its dialog is open, then stops/disposes that timer. The deferred focus request alone did not fix the failure.
+- Escape only cancelled after mouse interaction. The Windows overlay then polled the current Escape key state while its dialog was open. The deferred focus request alone did not fix the failure. Polling is now only the fallback; see "Escape hot key and copied files" below.
 - The abandoned-lock test hung during normal process shutdown. It now deliberately terminates its lock-holder process, checks the expected exit code as an integer, and retains the acquisition and recovery assertions.
 
 | Desktop check | Observed result |
@@ -73,7 +73,7 @@ The desktop findings exposed and led to these fixes:
 | Full-screen capture on one display | Known lines recognized; Raycast search window excluded |
 | Identical text near top and bottom | Both copies recognized exactly |
 
-These are user-reported desktop observations, supported by supplied screenshots/text; no screencast was collected. The native suite uses real OCR but does not exercise the Escape timer or selection UI.
+These are user-reported desktop observations, supported by supplied screenshots/text; no screencast was collected. At that time the native suite used real OCR but did not exercise the Escape timer or selection UI.
 
 ### Accuracy observations
 
@@ -90,6 +90,20 @@ A small 277 x 93 dark screenshot with a spelling underline produced character su
 ### Dependency audit
 
 The local npm audit reported five vulnerabilities. They remain unresolved; dependencies were not upgraded. In particular, the esbuild Windows file-serving advisory was identified. A search finding no direct serving references is not a security clearance. Review dependency updates separately from the hash-verified source patch.
+
+## Escape hot key and copied files
+
+The overlay registers Escape as a hot key while it is open, and polls the key only when another program already owns it. Copied files are checked for path, content and file size before they are decoded, and for pixel dimensions before they are rotated or converted.
+
+- `npm test` covers the policy and network-path messages, malformed helper output and development-only diagnostics.
+- `npm run test:windows` adds native tests for the hot key and its fallback, EXIF orientation, the size check before rotation, network paths, a metafile named `.png`, a 30000 x 30000 PNG and Constrained Language mode.
+- The test that presses Escape needs an interactive desktop and is skipped without one. To require it:
+
+```powershell
+npm.cmd run test:windows -- -RequireDesktop
+```
+
+Development builds print helper timings, DPI mode and hot-key failures to the console.
 
 ## macOS compatibility checks — pending on device
 

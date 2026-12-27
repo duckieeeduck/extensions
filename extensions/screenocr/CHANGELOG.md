@@ -1,5 +1,14 @@
 # ScreenOCR Changelog
 
+## [Windows Improvements] - {PR_MERGE_DATE}
+
+- Pressing Escape to cancel the Windows selection overlay no longer also reaches the app underneath.
+- Windows now says when a PowerShell policy blocks recognition instead of showing a generic failure.
+- The Windows selection overlay no longer waits for the OCR engine to load.
+- Copied photo files are rotated according to their EXIF orientation on Windows.
+- On Windows, files copied from a network path such as `\\server\share` are no longer opened. Copy the file to your PC first.
+- On Windows, copied files are decoded only when their content is a PNG, JPEG, GIF, BMP or TIFF image.
+
 ## [New Preferences] - 2026-11-16
 
 - Added `Close Raycast before selection` preference for `Recognize Text` and `Detect Barcode/QR Code` commands: Disable if you want to select an area in the Raycast window. You can still use a keyboard shortcut to not see the Raycast window.
